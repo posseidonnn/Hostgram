@@ -7,9 +7,11 @@ load_dotenv()
 from aiohttp import web
 from bson.binary import Binary
 from pyrogram import Client, filters, idle
-from pyrogram.enums import ButtonStyle as S, ParseMode
+from pyrogram.enums import ButtonStyle as S, ParseMode, RichButtonStyle as RichStyle
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import InlineKeyboardButton as Btn, InlineKeyboardMarkup as KB
+from pyrogram.types import (InputRichBlockButtons, InputRichBlockDivider, InputRichBlockParagraph,
+                            InputRichMessage, RichMessageButton)
 
 import core
 from core import db
@@ -49,8 +51,37 @@ def spawn(coro):
     t.add_done_callback(tasks.discard)
 
 
-async def say(text, kb=None):
-    return await bot.send_message(OWNER, text, reply_markup=kb)
+ui = {"mid": None}  # the single panel message
+
+
+async def drop(mid):
+    try:
+        await bot.delete_messages(OWNER, mid)
+    except Exception:
+        pass
+
+
+async def say(text, kb=None, rich=None):
+    if not rich:
+        kb = kb or KB([[b("‹ Home", "home")]])
+    if ui["mid"]:
+        try:
+            body = {"rich_text": rich} if rich else {"text": text}
+            return await bot.edit_message_text(OWNER, ui["mid"], reply_markup=kb, **body)
+        except MessageNotModified:
+            return
+        except Exception:
+            await drop(ui["mid"])
+    if rich:
+        m = await bot.send_rich_message(OWNER, rich, reply_markup=kb)
+    else:
+        m = await bot.send_message(OWNER, text, reply_markup=kb)
+    ui["mid"] = m.id
+
+
+async def alert(text):
+    """Background events get their own message so they are not missed."""
+    await bot.send_message(OWNER, text, reply_markup=KB([[b("‹ Home", "home")]]))
 
 
 # ---------- screens ----------
@@ -59,7 +90,7 @@ async def home():
     drafts = [d["_id"] async for d in db.find({"cmd": None})]
     count = {k: sum(core.status(n) == k for n in names) for k in ICON}
     rows = [[b(f"{ICON[core.status(n)][0]}  {n}", f"open:{n}", ICON[core.status(n)][1])] for n in names]
-    rows += [[b(f"◌  {n} (setup baki)", f"setup:{n}")] for n in drafts]
+    rows += [[b(f"◌  {n} (finish setup)", f"setup:{n}")] for n in drafts]
     rows.append([b("＋ New App", "new", S.PRIMARY), b("⟳ Refresh", "home")])
     text = head("Dashboard") + "\n".join(f"{ICON[k][0]} {k.title()}: <b>{v}</b>" for k, v in count.items())
     return text + "\n\n<i>Credit: @AnnihilusOP</i>", KB(rows)
@@ -95,7 +126,7 @@ async def var_screen(name):
     rows = [[b(f"{'●' if k in mine else '○'} {k}", f"var:{name}:{i}", S.SUCCESS if k in mine else S.DEFAULT)]
             for i, k in enumerate(keys)]
     rows.append([b("＋ Add Variable", f"add:{name}", S.PRIMARY), b("‹ Back", f"open:{name}")])
-    note = "● tomar set kora   ○ repo/config theke pawa\nBodlanor por Restart dao."
+    note = "● set by you   ○ from repo/config\nRestart after changes."
     return head(f"{name} ▸ Variables") + note, KB(rows)
 
 
@@ -107,32 +138,36 @@ async def ask_vars(name):
     state.clear()
     state.update(step="vars", name=name)
     found = core.detect(core.ROOT / name)
-    hint = f"\nRepo te paoa gelo: <code>{esc(', '.join(found))[:1500]}</code>\n" if found else ""
-    await say(head(f"{name} ▸ Variables") + "Ei bhabe pathao:\n<code>API_ID=123456 ; API_HASH=abc ; ADMIN=123,456</code>\n" + hint,
+    hint = f"\nSpotted in your repo: <code>{esc(', '.join(found))[:1500]}</code>\n" if found else ""
+    await say(head(f"{name} ▸ Variables") + "Drop them like this:\n<code>API_ID=123456 ; API_HASH=abc ; ADMIN=123,456</code>\n" + hint,
               KB([[b("Skip ▸", f"skip:{name}", S.PRIMARY)]]))
 
 
 async def ask_cmd(name):
     state.clear()
     state.update(step="cmd", name=name)
-    rows = [[b(c, f"pick:{name}:{i}", S.PRIMARY)] for i, c in enumerate(CMDS)]
-    await say(head(f"{name} ▸ Run Command") + "Ekta chepo, ba nijer command likhe pathao.", KB(rows))
+    blocks = [InputRichBlockParagraph(f"◆ HOSTGRAM  ▸  {name}  ▸  Run Command"), InputRichBlockDivider(),
+              InputRichBlockParagraph("Pick one, or just type your own command ↓")]
+    blocks += [InputRichBlockButtons([RichMessageButton(c, style=RichStyle.PRIMARY, callback_data=f"pick:{name}:{i}")])
+               for i, c in enumerate(CMDS)]
+    blocks.append(InputRichBlockButtons([RichMessageButton("‹ Home", callback_data="home")]))
+    await say(None, rich=InputRichMessage(blocks=blocks))
 
 
 # ---------- actions ----------
 async def deploy(name, update=False):
     """Run with lock held. Reports success or the log."""
     crashes.pop(name, None)
-    await say(f"◌ <b>{name}</b> deploy hocche...")
+    await say(f"◌ <b>{name}</b> is cooking... hold up")
     p = await core.start(name, update)
     await asyncio.sleep(8)
     if p.returncode is None:
         spawn(watch(name, p))
-        await say(f"✓ <b>{name}</b> Hostgram e deploy hoyeche.", (await panel(name))[1])
+        await say(f"✓ <b>{name}</b> is live on Hostgram. We're so back.", (await panel(name))[1])
     else:
         await db.update_one({"_id": name}, {"$set": {"on": False}})
         core.procs.pop(name, None)
-        await say(f"✕ <b>{name}</b> start holo na (code {p.returncode})\n<pre>{esc(core.tail(name, 2000))}</pre>",
+        await say(f"✕ <b>{name}</b> flopped (code {p.returncode}). Receipts:\n<pre>{esc(core.tail(name, 2000))}</pre>",
                   (await panel(name))[1])
 
 
@@ -144,36 +179,41 @@ async def watch(name, p):
     crashes[name] = [t for t in crashes.get(name, []) if now - t < 600] + [now]
     if len(crashes[name]) > 3:
         await db.update_one({"_id": name}, {"$set": {"on": False}})
-        return await say(f"✕ <b>{name}</b> bar bar crash korche. Logs dekho.")
+        return await alert(f"✕ <b>{name}</b> keeps crashing, so I benched it. Peep the logs.")
     await asyncio.sleep(10)
     async with lock(name):
         if core.procs.get(name) is p:
             try:
                 spawn(watch(name, await core.start(name)))
             except Exception as e:
-                await say(f"✕ {name}: {esc(str(e)[-1000:])}")
+                await alert(f"✕ {name}: {esc(str(e)[-1000:])}")
 
 
 # ---------- messages ----------
 @bot.on_message(private & filters.command(["start", "cancel"]))
 async def cmd_start(_, m):
     state.clear()
+    await m.delete()
+    if ui["mid"]:
+        await drop(ui["mid"])
+        ui["mid"] = None
     await say(*await home())
 
 
 @bot.on_message(private & filters.document)
 async def on_file(_, m):
     if state.get("step") not in ("source", "upload"):
-        return await say("Age New App ba Upload Files chapo.")
+        return await say("Hit New App or Upload Files first.")
     name, doc = state["name"], m.document
     if doc.file_size > 8_000_000:
-        return await say("8 MB er choto file dao.")
+        return await say("File too chonky. Keep it under 8 MB.")
     data = (await m.download(in_memory=True)).getvalue()
+    await m.delete()
     filename = os.path.basename(doc.file_name or "bot.py")
     old = (await db.find_one({"_id": name}) or {}).get("files", [])
     files = [f for f in old if f["name"] != filename] + [{"name": filename, "data": Binary(data)}]
     if sum(len(f["data"]) for f in files) > 12_000_000:
-        return await say("Total 12 MB er beshi hoye jacche.")
+        return await say("That's over 12 MB total. Too much.")
     try:
         core.unpack(core.ROOT / name, filename, data)
     except Exception as e:
@@ -181,39 +221,38 @@ async def on_file(_, m):
     await db.update_one({"_id": name}, {"$set": {"files": files},
                         "$setOnInsert": {"env": {}, "cmd": None, "on": False}}, upsert=True)
     state["step"] = "upload"
-    await say(f"✓ <code>{esc(filename)}</code> pelam. Aro file (requirements.txt) pathate paro.",
+    await say(f"✓ <code>{esc(filename)}</code> secured. Got more (requirements.txt)? Send it.",
               KB([[b("✓ Done", f"done:{name}", S.SUCCESS)]]))
 
 
 @bot.on_message(private & filters.text)
 async def on_text(_, m):
     step, name, text = state.get("step"), state.get("name"), m.text.strip()
+    await m.delete()
     if not step:
         return await say(*await home())
     if step == "name":
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,20}", text):
-            return await say("Name: 1-20 ta letter, number, - ba _")
+            return await say("Name: 1-20 letters, numbers, - or _")
         if await db.find_one({"_id": text}):
-            return await say("Ei name already ache.")
+            return await say("That name's taken, bestie.")
         state.update(step="source", name=text)
-        return await say(head(f"{text} ▸ Source") + "Git URL pathao:\n<code>https://PAT@github.com/user/repo</code>\n\n"
-                         "Ba direct <b>bot.py / .zip</b> upload koro.")
+        return await say(head(f"{text} ▸ Source") + "Drop your Git URL:\n<code>https://PAT@github.com/user/repo</code>\n\n"
+                         "Or just upload <b>bot.py / .zip</b>.")
     if step == "source":
         url = re.fullmatch(r"(?:git clone )?https://(?:([^@/\s]+)@)?github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?/?", text)
         if not url:
-            return await say("GitHub URL ta thik nei. /cancel")
+            return await say("That GitHub URL ain't it. Try again.")
         token, repo = url.groups()
-        if token:
-            await m.delete()
         doc = {"_id": name, "repo": f"https://github.com/{repo}", "token": core.enc(token) if token else None,
                "env": {}, "cmd": None, "on": False}
-        await say("⇣ Clone hocche...")
+        await say("⇣ Cloning your repo...")
         try:
             shutil.rmtree(core.ROOT / name, ignore_errors=True)
             await core.fetch(doc)
             current = (await core.git(doc, "branch", "--show-current", cwd=core.ROOT / name)).strip()
         except Exception as e:
-            return await say(f"✕ Clone holo na. Abar URL pathao.\n<pre>{esc(str(e)[-800:])}</pre>")
+            return await say(f"✕ Clone failed. Send the URL again.\n<pre>{esc(str(e)[-800:])}</pre>")
         await db.insert_one({**doc, "branch": current})
         return await ask_vars(name)
     if step in ("vars", "add"):
@@ -221,19 +260,16 @@ async def on_text(_, m):
         if not values:
             return await say("Format: <code>KEY=value ; KEY2=value</code>")
         await save_vars(name, values)
-        await m.delete()
         return await (ask_cmd(name) if step == "vars" else say(*await var_screen(name)))
     if step == "edit":
         await save_vars(name, {state["key"]: text})
-        await m.delete()
         return await say(*await var_screen(name))
     if step == "token":
         await db.update_one({"_id": name}, {"$set": {"token": core.enc(text)}})
-        await m.delete()
     elif step == "cmd":
         return await set_cmd(name, text)
     else:
-        return await say("File pathao, ba /cancel")
+        return await say("Send a file, or bail with /cancel")
     state.clear()
     await say(*await panel(name))
 
@@ -256,13 +292,8 @@ async def set_cmd(name, cmd):
 async def on_button(_, c):
     await c.answer()
     action, name, arg = (c.data.split(":") + ["", ""])[:3]
-    msg = c.message
-
-    async def show(text, kb):
-        try:
-            await msg.edit_text(text, reply_markup=kb)
-        except MessageNotModified:
-            pass
+    ui["mid"] = c.message.id
+    show = say
 
     if action == "home":
         state.clear()
@@ -270,7 +301,7 @@ async def on_button(_, c):
     if action == "new":
         state.clear()
         state["step"] = "name"
-        return await say(head("New App") + "App er ekta name pathao. /cancel")
+        return await say(head("New App") + "Name your app.")
     doc = await db.find_one({"_id": name})
     if not doc:
         return await show(*await home())
@@ -284,12 +315,12 @@ async def on_button(_, c):
             return await ask_vars(name)
         state.clear()
         state.update(step="source", name=name)
-        return await say("Git URL ba file pathao.")
+        return await say("Send a Git URL or a file.")
     if action == "done":
         state.clear()
         if doc["cmd"] is None:
             return await ask_vars(name)
-        return await say("✓ Files save holo. Restart dao.", (await panel(name))[1])
+        return await say("✓ Files saved. Hit restart.", (await panel(name))[1])
     if action == "skip":
         return await ask_cmd(name)
     if action == "pick":
@@ -304,7 +335,7 @@ async def on_button(_, c):
         key = keys[int(arg)]
         value = core.dec(doc["env"][key]) if key in doc.get("env", {}) else core.detect(core.ROOT / name).get(key, "")
         state.update(step="edit", key=key)
-        return await show(head(f"{name} ▸ {key}") + f"Ekhon:\n<code>{esc(value[:3000]) or '(khali)'}</code>\n\nNotun value pathao.",
+        return await show(head(f"{name} ▸ {key}") + f"Right now:\n<code>{esc(value[:3000]) or '(empty)'}</code>\n\nSend the new value.",
                           KB([[b("✕ Remove my value", f"unset:{name}:{arg}", S.DANGER), b("‹ Back", f"vars:{name}")]]))
     if action == "unset":
         keys = state.get("keys", [])
@@ -322,17 +353,17 @@ async def on_button(_, c):
     if action in ("add", "cmd", "token", "up"):
         state.clear()
         state.update(step="upload" if action == "up" else action, name=name)
-        ask = {"add": "<code>KEY=value ; KEY2=value</code> pathao.", "cmd": "Notun run command pathao.",
-               "token": "Notun PAT pathao.", "up": "Notun file / zip pathao."}[action]
-        return await say(ask + "\n/cancel")
+        ask = {"add": "Send <code>KEY=value ; KEY2=value</code>", "cmd": "Send the new run command.",
+               "token": "Send the new PAT.", "up": "Send the new file / zip."}[action]
+        return await say(ask)
     if action == "logs":
-        return await say(head(f"{name} ▸ Logs") + f"<pre>{esc(core.tail(name)) or 'Log khali'}</pre>",
+        return await say(head(f"{name} ▸ Logs") + f"<pre>{esc(core.tail(name)) or 'No logs yet'}</pre>",
                          KB([[b("⟳ Refresh", f"logs:{name}"), b("‹ Back", f"open:{name}")]]))
     if action == "ask":
-        return await show(head(name) + "Pakka delete korbe?", KB([[
-            b("✕ Delete", f"delete:{name}", S.DANGER), b("‹ Na", f"open:{name}", S.SUCCESS)]]))
+        return await show(head(name) + "Delete fr? No undo.", KB([[
+            b("✕ Delete", f"delete:{name}", S.DANGER), b("‹ Nah", f"open:{name}", S.SUCCESS)]]))
     if lock(name).locked():
-        return await say("◌ Ei app er kaj cholche, ektu wait koro.")
+        return await say("◌ This app's busy, give it a sec.")
     async with lock(name):
         try:
             if action == "br":
@@ -342,7 +373,7 @@ async def on_button(_, c):
                 rows = [[b(f"● {x}" if x == doc.get("branch") else x, f"use:{name}:{i}",
                            S.SUCCESS if x == doc.get("branch") else S.DEFAULT)] for i, x in enumerate(names)]
                 rows.append([b("‹ Back", f"open:{name}")])
-                return await show(head(f"{name} ▸ Branches") + "Je branch deploy korbe seta chapo.", KB(rows))
+                return await show(head(f"{name} ▸ Branches") + "Pick the branch to ship.", KB(rows))
             if action == "use":
                 if state.get("name") != name or "branches" not in state:
                     return await show(*await panel(name))
@@ -355,7 +386,7 @@ async def on_button(_, c):
                 await core.stop(name)
             elif action in ("pause", "resume"):
                 if core.status(name) == "stopped":
-                    await say("App cholche na.")
+                    await say("App ain't running.")
                 else:
                     core.pause(name, action == "pause")
                     await db.update_one({"_id": name}, {"$set": {"paused": action == "pause"}})
@@ -379,7 +410,7 @@ async def restore():
                     core.pause(d["_id"], True)
                     await db.update_one({"_id": d["_id"]}, {"$set": {"paused": True}})
             except Exception as e:
-                await say(f"✕ {d['_id']}: {esc(str(e)[-1000:])}")
+                await alert(f"✕ {d['_id']}: {esc(str(e)[-1000:])}")
 
 
 async def main():
