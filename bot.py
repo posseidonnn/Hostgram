@@ -139,7 +139,7 @@ async def ask_vars(name):
     state.update(step="vars", name=name)
     found = core.detect(core.ROOT / name)
     hint = f"\nSpotted in your repo: <code>{esc(', '.join(found))[:1500]}</code>\n" if found else ""
-    await say(head(f"{name} ▸ Variables") + "Drop them like this:\n<code>API_ID=123456 ; API_HASH=abc ; ADMIN=123,456</code>\n" + hint,
+    await say(head(f"{name} ▸ Variables") + "Drop them like this:\n<pre>API_ID=123456\nAPI_HASH=abc\nADMIN=123,456</pre>\n" + hint,
               KB([[b("Skip ▸", f"skip:{name}", S.PRIMARY)]]))
 
 
