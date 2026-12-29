@@ -173,7 +173,7 @@ def unpack(path, filename, data):
         return
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         if sum(i.file_size for i in z.infolist()) > 100_000_000:
-            raise RuntimeError("Zip onek boro")
+            raise RuntimeError("Zip too thicc (max 100 MB)")
         files = [i for i in z.infolist() if not i.is_dir()]
         tops = {i.filename.split("/")[0] for i in files}
         strip = len(tops) == 1 and all("/" in i.filename for i in files)
