@@ -61,22 +61,30 @@ async def drop(mid):
         pass
 
 
-async def say(text, kb=None, rich=None):
+ui_lock = asyncio.Lock()
+
+
+async def say(text, kb=None, rich=None, fresh=False):
     if not rich:
         kb = kb or KB([[b("‹ Home", "home")]])
-    if ui["mid"]:
-        try:
-            body = {"rich_text": rich} if rich else {"text": text}
-            return await bot.edit_message_text(OWNER, ui["mid"], reply_markup=kb, **body)
-        except MessageNotModified:
-            return
-        except Exception:
+    async with ui_lock:  # parallel updates must not create two panels
+        if fresh and ui["mid"]:
             await drop(ui["mid"])
-    if rich:
-        m = await bot.send_rich_message(OWNER, rich, reply_markup=kb)
-    else:
-        m = await bot.send_message(OWNER, text, reply_markup=kb)
-    ui["mid"] = m.id
+            ui["mid"] = None
+        if ui["mid"]:
+            try:
+                body = {"rich_text": rich} if rich else {"text": text}
+                return await bot.edit_message_text(OWNER, ui["mid"], reply_markup=kb, **body)
+            except MessageNotModified:
+                return
+            except Exception:
+                await drop(ui["mid"])
+        if rich:
+            m = await bot.send_rich_message(OWNER, rich, reply_markup=kb)
+        else:
+            m = await bot.send_message(OWNER, text, reply_markup=kb)
+        ui["mid"] = m.id
+        await db.database.ui.update_one({"_id": "panel"}, {"$set": {"mid": m.id}}, upsert=True)
 
 
 async def alert(text):
@@ -156,11 +164,11 @@ async def ask_cmd(name):
     blocks = [InputRichBlockParagraph(f"◆ HOSTGRAM  ▸  {name}  ▸  Run Command"), InputRichBlockDivider()]
     if names:
         blocks.append(InputRichBlockParagraph("Which branch we shipping?"))
-        for i, x in enumerate(names):
-            on = x == doc.get("branch")
-            blocks.append(InputRichBlockButtons([RichMessageButton(
-                f"● {x}" if on else x, style=RichStyle.SUCCESS if on else RichStyle.DEFAULT,
-                callback_data=f"rb:{name}:{i}")]))
+        buttons = [RichMessageButton(
+            f"● {x}" if x == doc.get("branch") else x,
+            style=RichStyle.SUCCESS if x == doc.get("branch") else RichStyle.DEFAULT,
+            callback_data=f"rb:{name}:{i}") for i, x in enumerate(names)]
+        blocks += [InputRichBlockButtons(buttons[i:i + 3]) for i in range(0, len(buttons), 3)]
         blocks.append(InputRichBlockDivider())
     blocks.append(InputRichBlockParagraph("Pick a run command, or just type your own ↓"))
     blocks += [InputRichBlockButtons([RichMessageButton(c, style=RichStyle.PRIMARY, callback_data=f"pick:{name}:{i}")])
@@ -209,10 +217,7 @@ async def watch(name, p):
 async def cmd_start(_, m):
     state.clear()
     await m.delete()
-    if ui["mid"]:
-        await drop(ui["mid"])
-        ui["mid"] = None
-    await say(*await home())
+    await say(*await home(), fresh=True)
 
 
 @bot.on_message(private & filters.document)
@@ -401,6 +406,8 @@ async def on_button(_, c):
                 state.update(name=name, branches=names)
                 rows = [[b(f"● {x}" if x == doc.get("branch") else x, f"use:{name}:{i}",
                            S.SUCCESS if x == doc.get("branch") else S.DEFAULT)] for i, x in enumerate(names)]
+                flat = [row[0] for row in rows]
+                rows = [flat[i:i + 3] for i in range(0, len(flat), 3)]
                 rows.append([b("‹ Back", f"open:{name}")])
                 return await show(head(f"{name} ▸ Branches") + "Pick the branch to ship.", KB(rows))
             if action == "use":
@@ -449,6 +456,7 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080))).start()
     await bot.start()
+    ui["mid"] = (await db.database.ui.find_one({"_id": "panel"}) or {}).get("mid")
     spawn(restore())
     try:
         await idle()
