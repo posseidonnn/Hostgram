@@ -144,10 +144,25 @@ async def ask_vars(name):
 
 
 async def ask_cmd(name):
+    doc = await db.find_one({"_id": name})
+    names = []
+    if doc.get("repo"):
+        try:
+            names = (await core.branches(doc))[:40]
+        except RuntimeError:
+            pass  # list unavailable: the cloned branch is used
     state.clear()
-    state.update(step="cmd", name=name)
-    blocks = [InputRichBlockParagraph(f"◆ HOSTGRAM  ▸  {name}  ▸  Run Command"), InputRichBlockDivider(),
-              InputRichBlockParagraph("Pick one, or just type your own command ↓")]
+    state.update(step="cmd", name=name, branches=names)
+    blocks = [InputRichBlockParagraph(f"◆ HOSTGRAM  ▸  {name}  ▸  Run Command"), InputRichBlockDivider()]
+    if names:
+        blocks.append(InputRichBlockParagraph("Which branch we shipping?"))
+        for i, x in enumerate(names):
+            on = x == doc.get("branch")
+            blocks.append(InputRichBlockButtons([RichMessageButton(
+                f"● {x}" if on else x, style=RichStyle.SUCCESS if on else RichStyle.DEFAULT,
+                callback_data=f"rb:{name}:{i}")]))
+        blocks.append(InputRichBlockDivider())
+    blocks.append(InputRichBlockParagraph("Pick a run command, or just type your own ↓"))
     blocks += [InputRichBlockButtons([RichMessageButton(c, style=RichStyle.PRIMARY, callback_data=f"pick:{name}:{i}")])
                for i, c in enumerate(CMDS)]
     blocks.append(InputRichBlockButtons([RichMessageButton("‹ Home", callback_data="home")]))
@@ -322,6 +337,20 @@ async def on_button(_, c):
             return await ask_vars(name)
         return await say("✓ Files saved. Hit restart.", (await panel(name))[1])
     if action == "skip":
+        return await ask_cmd(name)
+    if action == "rb":
+        names = state.get("branches", [])
+        if state.get("name") != name or int(arg) >= len(names):
+            return await ask_cmd(name)
+        if lock(name).locked():
+            return
+        async with lock(name):
+            new = {**doc, "branch": names[int(arg)]}
+            try:
+                await core.fetch(new, update=True)
+                await db.update_one({"_id": name}, {"$set": {"branch": new["branch"]}})
+            except Exception as e:
+                return await say(f"✕ <pre>{esc(str(e)[-800:])}</pre>", KB([[b("‹ Back", f"setup:{name}")]]))
         return await ask_cmd(name)
     if action == "pick":
         return await set_cmd(name, CMDS[int(arg)])
